@@ -2686,13 +2686,14 @@ void TrackPresentedImagesSubset(uint32_t count, const VkSwapchainKHR* swapchains
         }
     }
 }
-
 void VulkanCaptureManager::PostProcess_vkQueuePresentKHR(
     std::shared_lock<CommonCaptureManager::ApiCallMutexT>& current_lock,
     VkResult                                               result,
     VkQueue                                                queue,
     const VkPresentInfoKHR*                                pPresentInfo)
 {
+    
+
     if ((result == VK_SUCCESS) || (result == VK_SUBOPTIMAL_KHR))
     {
         if (IsCaptureModeTrack())
@@ -2725,7 +2726,8 @@ void VulkanCaptureManager::PostProcess_vkQueuePresentKHR(
             }
         }
     }
-
+    
+    
     EndFrame(current_lock);
 }
 

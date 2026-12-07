@@ -134,6 +134,8 @@ target_sources(gfxrecon_encode
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_state_writer.h
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_state_writer.cpp
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_track_struct.h
+		    ${CMAKE_CURRENT_LIST_DIR}/fuzzing_pipeline.h
+		    ${CMAKE_CURRENT_LIST_DIR}/shared_coverage.h
                     $<$<BOOL:${D3D12_SUPPORT}>:${PROJECT_SOURCE_DIR}/framework/generated/generated_dx12_api_call_encoders.h>
                     $<$<BOOL:${D3D12_SUPPORT}>:${PROJECT_SOURCE_DIR}/framework/generated/generated_dx12_api_call_encoders.cpp>
                     $<$<BOOL:${D3D12_SUPPORT}>:${PROJECT_SOURCE_DIR}/framework/generated/generated_dx12_struct_unwrappers.h>
@@ -167,7 +169,7 @@ target_sources(gfxrecon_encode
                     ${PROJECT_SOURCE_DIR}/framework/generated/generated_vulkan_struct_handle_wrappers.h
                     ${PROJECT_SOURCE_DIR}/framework/generated/generated_vulkan_struct_handle_wrappers.cpp
                     ${PROJECT_SOURCE_DIR}/framework/generated/generated_vulkan_state_table.h
-
+		    
 )
 
 if (MSVC)

@@ -40,6 +40,7 @@
 #include "generated/generated_vulkan_command_buffer_util.h"
 #include "generated/generated_vulkan_struct_handle_wrappers.h"
 #include "util/defines.h"
+#include "encode/fuzzing_pipeline.h"
 
 #include "vulkan/vulkan.h"
 #include "vk_video/vulkan_video_codec_h264std.h"
@@ -3157,6 +3158,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(
 
     VkResult result = vulkan_wrappers::GetDeviceTable(device)->CreateShaderModule(device, pCreateInfo_unwrapped, pAllocator, pShaderModule);
 
+    // 👇👇👇 [퍼저 주입 코드] 셰이더 해시 등록 👇👇👇
+    if (result == VK_SUCCESS && pShaderModule != nullptr) {
+        FuzzingPipeline::Get()->RegisterShader(
+            (uint64_t)(*pShaderModule), 
+            pCreateInfo->pCode, 
+            pCreateInfo->codeSize
+        );
+    }
+
     if (result >= 0)
     {
         vulkan_wrappers::CreateWrappedHandle<vulkan_wrappers::DeviceWrapper, vulkan_wrappers::NoParentWrapper, vulkan_wrappers::ShaderModuleWrapper>(device, vulkan_wrappers::NoParentWrapper::kHandleValue, pShaderModule, VulkanCaptureManager::GetUniqueId);
@@ -4024,6 +4034,13 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
 
+    FuzzingPipeline::Get()->BindPipelineToCmd((uint64_t)commandBuffer, (uint64_t)pipeline, pipelineBindPoint);
+    fprintf(FuzzingPipeline::Get()->GetLogFile(),
+        "[BIND-RAW] cb=0x%lx bindPoint=%d pipeline=0x%lx\n",
+        (uint64_t)commandBuffer,
+        (int)pipelineBindPoint,
+        (uint64_t)pipeline);
+    fflush(FuzzingPipeline::Get()->GetLogFile());
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdBindPipeline>::Dispatch(manager, commandBuffer, pipelineBindPoint, pipeline);
 
 }
@@ -4149,7 +4166,6 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
     }
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
-
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDispatch>::Dispatch(manager, commandBuffer, groupCountX, groupCountY, groupCountZ);
 
 }
@@ -5024,7 +5040,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     }
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
-
+    // 👇👇👇 [퍼저 주입 코드] 진짜 셰이더 실행 카운트 증가! 👇👇👇
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDraw>::Dispatch(manager, commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 
 }
@@ -5066,7 +5083,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     }
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
-
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexed>::Dispatch(manager, commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 
 }
@@ -5106,7 +5123,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirect(
     }
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirect(commandBuffer, buffer, offset, drawCount, stride);
-
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirect>::Dispatch(manager, commandBuffer, buffer, offset, drawCount, stride);
 
 }
@@ -5146,7 +5163,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirect(
     }
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexedIndirect(commandBuffer, buffer, offset, drawCount, stride);
-
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexedIndirect>::Dispatch(manager, commandBuffer, buffer, offset, drawCount, stride);
 
 }
@@ -6807,7 +6824,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCount(
     }
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
-
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirectCount>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
 }
@@ -6851,7 +6868,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCount(
     }
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexedIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
-
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexedIndirectCount>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
 }
@@ -13544,6 +13561,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCountKHR(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirectCountKHR>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
 }
@@ -13588,6 +13606,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCountKHR(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexedIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexedIndirectCountKHR>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
 }
@@ -16773,6 +16792,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectByteCountEXT(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirectByteCountEXT(commandBuffer, instanceCount, firstInstance, counterBuffer, counterBufferOffset, counterOffset, vertexStride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirectByteCountEXT>::Dispatch(manager, commandBuffer, instanceCount, firstInstance, counterBuffer, counterBufferOffset, counterOffset, vertexStride);
 
 }
@@ -16981,6 +17001,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCountAMD(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirectCountAMD(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirectCountAMD>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
 }
@@ -17025,6 +17046,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCountAMD(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexedIndirectCountAMD(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexedIndirectCountAMD>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
 }
@@ -19868,6 +19890,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksNV(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksNV(commandBuffer, taskCount, firstTask);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksNV>::Dispatch(manager, commandBuffer, taskCount, firstTask);
 
 }
@@ -19908,6 +19931,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectNV(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksIndirectNV(commandBuffer, buffer, offset, drawCount, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksIndirectNV>::Dispatch(manager, commandBuffer, buffer, offset, drawCount, stride);
 
 }
@@ -19952,6 +19976,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectCountNV(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksIndirectCountNV(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksIndirectCountNV>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
 }
@@ -23791,6 +23816,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiEXT(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMultiEXT(commandBuffer, drawCount, pVertexInfo, instanceCount, firstInstance, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMultiEXT>::Dispatch(manager, commandBuffer, drawCount, pVertexInfo, instanceCount, firstInstance, stride);
 
 }
@@ -23835,6 +23861,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiIndexedEXT(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMultiIndexedEXT(commandBuffer, drawCount, pIndexInfo, instanceCount, firstInstance, stride, pVertexOffset);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMultiIndexedEXT>::Dispatch(manager, commandBuffer, drawCount, pIndexInfo, instanceCount, firstInstance, stride, pVertexOffset);
 
 }
@@ -24462,6 +24489,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawClusterHUAWEI(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawClusterHUAWEI(commandBuffer, groupCountX, groupCountY, groupCountZ);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawClusterHUAWEI>::Dispatch(manager, commandBuffer, groupCountX, groupCountY, groupCountZ);
 
 }
@@ -24498,6 +24526,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawClusterIndirectHUAWEI(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawClusterIndirectHUAWEI(commandBuffer, buffer, offset);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawClusterIndirectHUAWEI>::Dispatch(manager, commandBuffer, buffer, offset);
 
 }
@@ -29023,6 +29052,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksEXT(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksEXT(commandBuffer, groupCountX, groupCountY, groupCountZ);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksEXT>::Dispatch(manager, commandBuffer, groupCountX, groupCountY, groupCountZ);
 
 }
@@ -29063,6 +29093,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectEXT(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksIndirectEXT(commandBuffer, buffer, offset, drawCount, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksIndirectEXT>::Dispatch(manager, commandBuffer, buffer, offset, drawCount, stride);
 
 }
@@ -29107,6 +29138,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectCountEXT(
 
     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksIndirectCountEXT(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
+    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksIndirectCountEXT>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 
 }

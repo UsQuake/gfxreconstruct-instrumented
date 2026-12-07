@@ -36,6 +36,7 @@
 #include "util/platform.h"
 
 #include "vulkan/vk_layer.h"
+#include "encode/fuzzing_pipeline.h" // 우리가 만든 헤더 추가
 #include "vulkan/vulkan_ohos.h"
 #if ENABLE_OPENXR_SUPPORT
 #include "openxr/openxr_loader_negotiation.h"
@@ -108,7 +109,11 @@ VKAPI_ATTR VkResult VKAPI_CALL dispatch_CreateDevice(VkPhysicalDevice           
                                                      const VkAllocationCallbacks* pAllocator,
                                                      VkDevice*                    pDevice)
 {
-    return LayerVulkanEntry::Get()->dispatch_CreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    auto result = LayerVulkanEntry::Get()->dispatch_CreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    if (result == VK_SUCCESS) {
+        FuzzingPipeline::Get()->Start();
+    }
+    return result; 
 }
 
 encode::VulkanEntryBase* LayerVulkanEntry::InitSingleton()

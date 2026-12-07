@@ -70,7 +70,8 @@ target_link_libraries(VkLayer_gfxreconstruct
                         vulkan_registry
                         $<$<BOOL:${OPENXR_SUPPORT_ENABLED}>:OpenXR>
                         platform_specific
-                        project_version)
+                        project_version
+			)
 
 # Limit what symbols are exported
 if(MSVC)

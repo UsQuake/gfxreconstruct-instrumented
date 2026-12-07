@@ -1,0 +1,809 @@
+diff --git a/framework/encode/CMakeLists.txt b/framework/encode/CMakeLists.txt
+index 9b8082d9..5d3618f5 100644
+--- a/framework/encode/CMakeLists.txt
++++ b/framework/encode/CMakeLists.txt
+@@ -134,6 +134,8 @@ target_sources(gfxrecon_encode
+                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_state_writer.h
+                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_state_writer.cpp
+                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_track_struct.h
++		    ${CMAKE_CURRENT_LIST_DIR}/fuzzing_pipeline.h
++		    ${CMAKE_CURRENT_LIST_DIR}/shared_coverage.h
+                     $<$<BOOL:${D3D12_SUPPORT}>:${PROJECT_SOURCE_DIR}/framework/generated/generated_dx12_api_call_encoders.h>
+                     $<$<BOOL:${D3D12_SUPPORT}>:${PROJECT_SOURCE_DIR}/framework/generated/generated_dx12_api_call_encoders.cpp>
+                     $<$<BOOL:${D3D12_SUPPORT}>:${PROJECT_SOURCE_DIR}/framework/generated/generated_dx12_struct_unwrappers.h>
+@@ -167,7 +169,7 @@ target_sources(gfxrecon_encode
+                     ${PROJECT_SOURCE_DIR}/framework/generated/generated_vulkan_struct_handle_wrappers.h
+                     ${PROJECT_SOURCE_DIR}/framework/generated/generated_vulkan_struct_handle_wrappers.cpp
+                     ${PROJECT_SOURCE_DIR}/framework/generated/generated_vulkan_state_table.h
+-
++		    
+ )
+ 
+ if (MSVC)
+diff --git a/framework/encode/custom_vulkan_api_call_encoders.cpp b/framework/encode/custom_vulkan_api_call_encoders.cpp
+index d9a8e37d..d52d462b 100644
+--- a/framework/encode/custom_vulkan_api_call_encoders.cpp
++++ b/framework/encode/custom_vulkan_api_call_encoders.cpp
+@@ -36,7 +36,7 @@
+ #include "generated/generated_vulkan_struct_encoders.h"
+ #include "generated/generated_vulkan_struct_handle_wrappers.h"
+ #include "util/defines.h"
+-
++#include "fuzzing_pipeline.h"
+ #include <cassert>
+ 
+ GFXRECON_BEGIN_NAMESPACE(gfxrecon)
+@@ -490,13 +490,89 @@ VKAPI_ATTR void VKAPI_CALL vkDumpAssetsGFXR()
+     VulkanCaptureManager* manager = VulkanCaptureManager::Get();
+     manager->SetWriteAssets();
+ }
++static void DumpPNextChain(FILE* log_file, const char* tag, const void* pNext)
++{
++    const VkBaseInStructure* cur =
++        reinterpret_cast<const VkBaseInStructure*>(pNext);
++
++    while (cur != nullptr)
++    {
++        fprintf(log_file,
++                "   [%s pNext] sType=%d ptr=%p next=%p\n",
++                tag,
++                cur->sType,
++                cur,
++                cur->pNext);
++        cur = cur->pNext;
++    }
++}
++
++static void DumpZeroShaderPipelineCreateInfo(
++    FILE* log_file,
++    uint64_t pipeline,
++    uint32_t i,
++    const VkGraphicsPipelineCreateInfo& ci_w,
++    const VkGraphicsPipelineCreateInfo& ci_u)
++{
++    fprintf(log_file,
++            "[PIPE-ZERO-DEBUG] i=%u pipeline=0x%lx "
++            "flags_w=0x%x flags_u=0x%x "
++            "stage_w=%u stage_u=%u "
++            "base_w=0x%lx base_u=0x%lx "
++            "baseIndex_w=%d baseIndex_u=%d "
++            "layout_w=0x%lx layout_u=0x%lx "
++            "renderPass_w=0x%lx renderPass_u=0x%lx "
++            "subpass_w=%u subpass_u=%u "
++            "pNext_w=%p pNext_u=%p\n",
++            i,
++            pipeline,
++            ci_w.flags,
++            ci_u.flags,
++            ci_w.stageCount,
++            ci_u.stageCount,
++            (uint64_t)ci_w.basePipelineHandle,
++            (uint64_t)ci_u.basePipelineHandle,
++            ci_w.basePipelineIndex,
++            ci_u.basePipelineIndex,
++            (uint64_t)ci_w.layout,
++            (uint64_t)ci_u.layout,
++            (uint64_t)ci_w.renderPass,
++            (uint64_t)ci_u.renderPass,
++            ci_w.subpass,
++            ci_u.subpass,
++            ci_w.pNext,
++            ci_u.pNext);
++
++    DumpPNextChain(log_file, "W", ci_w.pNext);
++    DumpPNextChain(log_file, "U", ci_u.pNext);
++    fflush(log_file);
++}
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice                            device,
+-                                                         VkPipelineCache                     pipelineCache,
+-                                                         uint32_t                            createInfoCount,
+-                                                         const VkGraphicsPipelineCreateInfo* pCreateInfos,
+-                                                         const VkAllocationCallbacks*        pAllocator,
+-                                                         VkPipeline*                         pPipelines)
++static const VkShaderModuleCreateInfo* FindInlineShaderModuleCreateInfo(const void* pNext)
++{
++    const VkBaseInStructure* cur =
++        reinterpret_cast<const VkBaseInStructure*>(pNext);
++
++    while (cur != nullptr)
++    {
++        if (cur->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
++        {
++            return reinterpret_cast<const VkShaderModuleCreateInfo*>(cur);
++        }
++
++        cur = cur->pNext;
++    }
++
++    return nullptr;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
++    VkDevice                            device,
++    VkPipelineCache                     pipelineCache,
++    uint32_t                            createInfoCount,
++    const VkGraphicsPipelineCreateInfo* pCreateInfos,
++    const VkAllocationCallbacks*        pAllocator,
++    VkPipeline*                         pPipelines)
+ {
+     if (!VulkanCaptureManager::Get()->GetAllowPipelineCompileRequired())
+     {
+@@ -508,19 +584,26 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice
+                 {
+                     pPipelines[j] = VK_NULL_HANDLE;
+                 }
++
+                 VulkanCaptureManager::Get()->WriteAnnotation(
+-                    format::AnnotationType::kText, format::kAnnotationPipelineCreationAttempt, "");
++                    format::AnnotationType::kText,
++                    format::kAnnotationPipelineCreationAttempt,
++                    "");
++
+                 GFXRECON_LOG_WARNING_ONCE(
+                     "VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT isn't suppported. Skip dispatch "
+                     "CreateGraphicsPipelines and not record the call. Force to return VK_PIPELINE_COMPILE_REQUIRED.");
++
+                 return VK_PIPELINE_COMPILE_REQUIRED;
+             }
+         }
+     }
+ 
+     auto force_command_serialization = VulkanCaptureManager::Get()->GetForceCommandSerialization();
++
+     std::shared_lock<CommonCaptureManager::ApiCallMutexT> shared_api_call_lock;
+     std::unique_lock<CommonCaptureManager::ApiCallMutexT> exclusive_api_call_lock;
++
+     if (force_command_serialization)
+     {
+         exclusive_api_call_lock = VulkanCaptureManager::AcquireExclusiveApiCallLock();
+@@ -533,29 +616,233 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice
+     bool omit_output_data = false;
+ 
+     CustomEncoderPreCall<format::ApiCallId::ApiCall_vkCreateGraphicsPipelines>::Dispatch(
+-        VulkanCaptureManager::Get(), device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
++        VulkanCaptureManager::Get(),
++        device,
++        pipelineCache,
++        createInfoCount,
++        pCreateInfos,
++        pAllocator,
++        pPipelines);
++
++    auto handle_unwrap_memory = VulkanCaptureManager::Get()->GetHandleUnwrapMemory();
+ 
+-    auto                                handle_unwrap_memory = VulkanCaptureManager::Get()->GetHandleUnwrapMemory();
+     const VkGraphicsPipelineCreateInfo* pCreateInfos_unwrapped =
+-        vulkan_wrappers::UnwrapStructArrayHandles(pCreateInfos, createInfoCount, handle_unwrap_memory);
++        vulkan_wrappers::UnwrapStructArrayHandles(
++            pCreateInfos,
++            createInfoCount,
++            handle_unwrap_memory);
+ 
+-    VkResult result = vulkan_wrappers::GetDeviceTable(device)->CreateGraphicsPipelines(
+-        device, pipelineCache, createInfoCount, pCreateInfos_unwrapped, pAllocator, pPipelines);
++   struct PendingPipelineCoverage
++{
++    std::vector<uint64_t> modules_wrapped;
++    std::vector<uint64_t> modules_unwrapped;
++
++    // stage.pNext에 inline VkShaderModuleCreateInfo가 들어온 경우
++    std::vector<uint64_t> inline_shader_hashes;
++
++    std::vector<uint64_t> library_pipelines_wrapped;
++    std::vector<uint64_t> library_pipelines_unwrapped;
++}; 
++
++    std::vector<PendingPipelineCoverage> pending(createInfoCount);
++
++    // 1. 호출 전/직후에 필요한 input handle들을 snapshot.
++    // pCreateInfos는 앱이 넘긴 wrapped handle 좌표계.
++    // pCreateInfos_unwrapped는 ICD 호출용 raw handle 좌표계.
++    for (uint32_t i = 0; i < createInfoCount; ++i)
++    {
++        if (pCreateInfos != nullptr && pCreateInfos[i].pStages != nullptr)
++{
++    for (uint32_t j = 0; j < pCreateInfos[i].stageCount; ++j)
++    {
++        const auto& st = pCreateInfos[i].pStages[j];
++
++        if (st.module != VK_NULL_HANDLE)
++        {
++            pending[i].modules_wrapped.push_back((uint64_t)st.module);
++        }
++        else
++        {
++            const auto* inline_ci =
++                FindInlineShaderModuleCreateInfo(st.pNext);
++
++            if (inline_ci != nullptr &&
++                inline_ci->pCode != nullptr &&
++                inline_ci->codeSize >= 20 &&
++                (inline_ci->codeSize % 4) == 0 &&
++                inline_ci->pCode[0] == 0x07230203)
++            {
++                uint64_t hash = FuzzingPipeline::CalculateSPIRVHashPublic(inline_ci->pCode, inline_ci->codeSize);
++
++                pending[i].inline_shader_hashes.push_back(hash);
++
++                if (FuzzingPipeline::Get()->GetLogFile())
++                {
++                    fprintf(FuzzingPipeline::Get()->GetLogFile(),
++                            "[INLINE-SHADER-W] pipeline_index=%u stage_index=%u stage=0x%x hash=0x%lx codeSize=%zu entry=%s\n",
++                            i,
++                            j,
++                            (uint32_t)st.stage,
++                            hash,
++                            inline_ci->codeSize,
++                            st.pName ? st.pName : "(null)");
++                    fflush(FuzzingPipeline::Get()->GetLogFile());
++                }
++            }
++        }
++    }
++}
++
++       if (pCreateInfos_unwrapped != nullptr && pCreateInfos_unwrapped[i].pStages != nullptr)
++{
++    for (uint32_t j = 0; j < pCreateInfos_unwrapped[i].stageCount; ++j)
++    {
++        const auto& st = pCreateInfos_unwrapped[i].pStages[j];
++
++        if (st.module != VK_NULL_HANDLE)
++        {
++            pending[i].modules_unwrapped.push_back((uint64_t)st.module);
++        }
++        else
++        {
++            const auto* inline_ci =
++                FindInlineShaderModuleCreateInfo(st.pNext);
++
++            if (inline_ci != nullptr &&
++                inline_ci->pCode != nullptr &&
++                inline_ci->codeSize >= 20 &&
++                (inline_ci->codeSize % 4) == 0 &&
++                inline_ci->pCode[0] == 0x07230203)
++            {
++                uint64_t hash = FuzzingPipeline::CalculateSPIRVHashPublic(inline_ci->pCode, inline_ci->codeSize);
++
++                pending[i].inline_shader_hashes.push_back(hash);
++            }
++        }
++    }
++} 
+ 
++        // 중요:
++        // library pipeline lookup은 pipeline_to_shaders key와 같은 좌표계를 써야 함.
++        // 우리는 pipeline key를 wrapped 기준으로 저장할 거라서,
++        // pCreateInfos[i].pNext, 즉 원본/wrapped pLibraries를 쓴다.
++        const auto* lib_info_w =
++            FuzzingPipeline::FindPipelineLibraryInfo(pCreateInfos[i].pNext);
++
++        if (lib_info_w != nullptr)
++        {
++            for (uint32_t k = 0; k < lib_info_w->libraryCount; ++k)
++            {
++                VkPipeline lib = lib_info_w->pLibraries[k];
++                if (lib != VK_NULL_HANDLE)
++                {
++                    pending[i].library_pipelines_wrapped.push_back((uint64_t)lib);
++                }
++            }
++        }
++    }
++
++    // 2. 실제 ICD 호출.
++    VkResult result =
++        vulkan_wrappers::GetDeviceTable(device)->CreateGraphicsPipelines(
++            device,
++            pipelineCache,
++            createInfoCount,
++            pCreateInfos_unwrapped,
++            pAllocator,
++            pPipelines);
++
++    // 3. 성공한 pipeline output을 wrapped handle로 변환.
+     if (result >= 0)
+     {
+-        vulkan_wrappers::CreateWrappedHandles<vulkan_wrappers::DeviceWrapper,
+-                                              vulkan_wrappers::PipelineCacheWrapper,
+-                                              vulkan_wrappers::PipelineWrapper>(
+-            device, pipelineCache, pPipelines, createInfoCount, VulkanCaptureManager::GetUniqueId);
++        vulkan_wrappers::CreateWrappedHandles<
++            vulkan_wrappers::DeviceWrapper,
++            vulkan_wrappers::PipelineCacheWrapper,
++            vulkan_wrappers::PipelineWrapper>(
++                device,
++                pipelineCache,
++                pPipelines,
++                createInfoCount,
++                VulkanCaptureManager::GetUniqueId);
+     }
+     else
+     {
+         omit_output_data = true;
+     }
+ 
++    // 4. 반드시 wrapping 이후의 pPipelines[i]로 coverage 등록.
++    if (result == VK_SUCCESS)
++    {
++        for (uint32_t i = 0; i < createInfoCount; ++i)
++        {
++            if (pPipelines == nullptr || pPipelines[i] == VK_NULL_HANDLE)
++            {
++                continue;
++            }
++
++            uint64_t pipeline_key = (uint64_t)(pPipelines[i]);
++
++            const auto& info = pending[i];
++
++
++	    bool zero_direct = info.modules_wrapped.empty() && info.modules_unwrapped.empty();
++
++	bool zero_libs = info.library_pipelines_wrapped.empty() && info.library_pipelines_unwrapped.empty();
++
++if (zero_direct && zero_libs) {
++    DumpZeroShaderPipelineCreateInfo(
++        FuzzingPipeline::Get()->GetLogFile(), // 없으면 log_file 접근 helper 만들기
++        pipeline_key,
++        i,
++        pCreateInfos[i],
++        pCreateInfos_unwrapped[i]);
++}
++           if (!info.inline_shader_hashes.empty())
++{
++    FuzzingPipeline::Get()->RegisterPipelineDirectHashes(
++        pipeline_key,
++        info.inline_shader_hashes);
++}
++else if (!info.modules_wrapped.empty() || !info.modules_unwrapped.empty())
++{
++    FuzzingPipeline::Get()->RegisterPipeline(
++        pipeline_key,
++        info.modules_wrapped,
++        info.modules_unwrapped);
++}
++else
++{
++    std::vector<uint64_t> deps;
++
++    deps.insert(deps.end(),
++                info.library_pipelines_wrapped.begin(),
++                info.library_pipelines_wrapped.end());
++
++    deps.insert(deps.end(),
++                info.library_pipelines_unwrapped.begin(),
++                info.library_pipelines_unwrapped.end());
++
++    if (!deps.empty())
++    {
++        FuzzingPipeline::Get()->RegisterPipelineFromLibraries(
++            pipeline_key,
++            deps);
++    }
++    else
++    {
++        FuzzingPipeline::Get()->RegisterPipeline(
++            pipeline_key,
++            info.modules_wrapped,
++            info.modules_unwrapped);
++    }
++} 
++        }
++    }
++
+     auto encoder =
+-        VulkanCaptureManager::Get()->BeginTrackedApiCallCapture(format::ApiCallId::ApiCall_vkCreateGraphicsPipelines);
++        VulkanCaptureManager::Get()->BeginTrackedApiCallCapture(
++            format::ApiCallId::ApiCall_vkCreateGraphicsPipelines);
++
+     if (encoder)
+     {
+         encoder->EncodeVulkanHandleValue<vulkan_wrappers::DeviceWrapper>(device);
+@@ -563,29 +850,40 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice
+         encoder->EncodeUInt32Value(createInfoCount);
+         EncodeStructArray(encoder, pCreateInfos, createInfoCount);
+         EncodeStructPtr(encoder, pAllocator);
++
+         encoder->EncodeVulkanHandleArray<vulkan_wrappers::PipelineWrapper>(
+-            pPipelines, createInfoCount, omit_output_data);
++            pPipelines,
++            createInfoCount,
++            omit_output_data);
++
+         encoder->EncodeEnumValue(result);
++
+         VulkanCaptureManager::Get()
+-            ->EndGroupCreateApiCallCapture<VkDevice,
+-                                           VkPipelineCache,
+-                                           vulkan_wrappers::PipelineWrapper,
+-                                           VkGraphicsPipelineCreateInfo>(
+-                result, device, pipelineCache, createInfoCount, pPipelines, pCreateInfos);
++            ->EndGroupCreateApiCallCapture<
++                VkDevice,
++                VkPipelineCache,
++                vulkan_wrappers::PipelineWrapper,
++                VkGraphicsPipelineCreateInfo>(
++                    result,
++                    device,
++                    pipelineCache,
++                    createInfoCount,
++                    pPipelines,
++                    pCreateInfos);
+     }
+ 
+-    CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCreateGraphicsPipelines>::Dispatch(VulkanCaptureManager::Get(),
+-                                                                                          result,
+-                                                                                          device,
+-                                                                                          pipelineCache,
+-                                                                                          createInfoCount,
+-                                                                                          pCreateInfos,
+-                                                                                          pAllocator,
+-                                                                                          pPipelines);
++    CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCreateGraphicsPipelines>::Dispatch(
++        VulkanCaptureManager::Get(),
++        result,
++        device,
++        pipelineCache,
++        createInfoCount,
++        pCreateInfos,
++        pAllocator,
++        pPipelines);
+ 
+     return result;
+ }
+-
+ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice                           device,
+                                                         VkPipelineCache                    pipelineCache,
+                                                         uint32_t                           createInfoCount,
+@@ -603,19 +901,24 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice
+                 {
+                     pPipelines[j] = VK_NULL_HANDLE;
+                 }
++
+                 VulkanCaptureManager::Get()->WriteAnnotation(
+                     format::AnnotationType::kText, format::kAnnotationPipelineCreationAttempt, "");
++
+                 GFXRECON_LOG_WARNING_ONCE(
+                     "VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT isn't suppported. Skip dispatch "
+                     "CreateComputePipelines and not record the call. Force to return VK_PIPELINE_COMPILE_REQUIRED.");
++
+                 return VK_PIPELINE_COMPILE_REQUIRED;
+             }
+         }
+     }
+ 
+     auto force_command_serialization = VulkanCaptureManager::Get()->GetForceCommandSerialization();
++
+     std::shared_lock<CommonCaptureManager::ApiCallMutexT> shared_api_call_lock;
+     std::unique_lock<CommonCaptureManager::ApiCallMutexT> exclusive_api_call_lock;
++
+     if (force_command_serialization)
+     {
+         exclusive_api_call_lock = VulkanCaptureManager::AcquireExclusiveApiCallLock();
+@@ -630,7 +933,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice
+     CustomEncoderPreCall<format::ApiCallId::ApiCall_vkCreateComputePipelines>::Dispatch(
+         VulkanCaptureManager::Get(), device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+ 
+-    auto                               handle_unwrap_memory = VulkanCaptureManager::Get()->GetHandleUnwrapMemory();
++    auto handle_unwrap_memory = VulkanCaptureManager::Get()->GetHandleUnwrapMemory();
++
+     const VkComputePipelineCreateInfo* pCreateInfos_unwrapped =
+         vulkan_wrappers::UnwrapStructArrayHandles(pCreateInfos, createInfoCount, handle_unwrap_memory);
+ 
+@@ -651,6 +955,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice
+ 
+     auto encoder =
+         VulkanCaptureManager::Get()->BeginTrackedApiCallCapture(format::ApiCallId::ApiCall_vkCreateComputePipelines);
++
+     if (encoder)
+     {
+         encoder->EncodeVulkanHandleValue<vulkan_wrappers::DeviceWrapper>(device);
+@@ -658,9 +963,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice
+         encoder->EncodeUInt32Value(createInfoCount);
+         EncodeStructArray(encoder, pCreateInfos, createInfoCount);
+         EncodeStructPtr(encoder, pAllocator);
++
+         encoder->EncodeVulkanHandleArray<vulkan_wrappers::PipelineWrapper>(
+             pPipelines, createInfoCount, omit_output_data);
++
+         encoder->EncodeEnumValue(result);
++
+         VulkanCaptureManager::Get()
+             ->EndGroupCreateApiCallCapture<VkDevice,
+                                            VkPipelineCache,
+diff --git a/framework/encode/vulkan_capture_manager.cpp b/framework/encode/vulkan_capture_manager.cpp
+index 99054fc9..a907c703 100644
+--- a/framework/encode/vulkan_capture_manager.cpp
++++ b/framework/encode/vulkan_capture_manager.cpp
+@@ -2686,13 +2686,14 @@ void TrackPresentedImagesSubset(uint32_t count, const VkSwapchainKHR* swapchains
+         }
+     }
+ }
+-
+ void VulkanCaptureManager::PostProcess_vkQueuePresentKHR(
+     std::shared_lock<CommonCaptureManager::ApiCallMutexT>& current_lock,
+     VkResult                                               result,
+     VkQueue                                                queue,
+     const VkPresentInfoKHR*                                pPresentInfo)
+ {
++    
++
+     if ((result == VK_SUCCESS) || (result == VK_SUBOPTIMAL_KHR))
+     {
+         if (IsCaptureModeTrack())
+@@ -2725,7 +2726,8 @@ void VulkanCaptureManager::PostProcess_vkQueuePresentKHR(
+             }
+         }
+     }
+-
++    
++    
+     EndFrame(current_lock);
+ }
+ 
+diff --git a/framework/generated/generated_vulkan_api_call_encoders.cpp b/framework/generated/generated_vulkan_api_call_encoders.cpp
+index dd9dad8c..ed77b6fd 100644
+--- a/framework/generated/generated_vulkan_api_call_encoders.cpp
++++ b/framework/generated/generated_vulkan_api_call_encoders.cpp
+@@ -40,6 +40,7 @@
+ #include "generated/generated_vulkan_command_buffer_util.h"
+ #include "generated/generated_vulkan_struct_handle_wrappers.h"
+ #include "util/defines.h"
++#include "encode/fuzzing_pipeline.h"
+ 
+ #include "vulkan/vulkan.h"
+ #include "vk_video/vulkan_video_codec_h264std.h"
+@@ -3157,6 +3158,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(
+ 
+     VkResult result = vulkan_wrappers::GetDeviceTable(device)->CreateShaderModule(device, pCreateInfo_unwrapped, pAllocator, pShaderModule);
+ 
++    // 👇👇👇 [퍼저 주입 코드] 셰이더 해시 등록 👇👇👇
++    if (result == VK_SUCCESS && pShaderModule != nullptr) {
++        FuzzingPipeline::Get()->RegisterShader(
++            (uint64_t)(*pShaderModule), 
++            pCreateInfo->pCode, 
++            pCreateInfo->codeSize
++        );
++    }
++
+     if (result >= 0)
+     {
+         vulkan_wrappers::CreateWrappedHandle<vulkan_wrappers::DeviceWrapper, vulkan_wrappers::NoParentWrapper, vulkan_wrappers::ShaderModuleWrapper>(device, vulkan_wrappers::NoParentWrapper::kHandleValue, pShaderModule, VulkanCaptureManager::GetUniqueId);
+@@ -4024,6 +4034,13 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
+ 
++    FuzzingPipeline::Get()->BindPipelineToCmd((uint64_t)commandBuffer, (uint64_t)pipeline, pipelineBindPoint);
++    fprintf(FuzzingPipeline::Get()->GetLogFile(),
++        "[BIND-RAW] cb=0x%lx bindPoint=%d pipeline=0x%lx\n",
++        (uint64_t)commandBuffer,
++        (int)pipelineBindPoint,
++        (uint64_t)pipeline);
++    fflush(FuzzingPipeline::Get()->GetLogFile());
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdBindPipeline>::Dispatch(manager, commandBuffer, pipelineBindPoint, pipeline);
+ 
+ }
+@@ -4149,7 +4166,6 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
+     }
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
+-
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDispatch>::Dispatch(manager, commandBuffer, groupCountX, groupCountY, groupCountZ);
+ 
+ }
+@@ -5024,7 +5040,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
+     }
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+-
++    // 👇👇👇 [퍼저 주입 코드] 진짜 셰이더 실행 카운트 증가! 👇👇👇
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDraw>::Dispatch(manager, commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+ 
+ }
+@@ -5066,7 +5083,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
+     }
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+-
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexed>::Dispatch(manager, commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+ 
+ }
+@@ -5106,7 +5123,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirect(
+     }
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirect(commandBuffer, buffer, offset, drawCount, stride);
+-
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirect>::Dispatch(manager, commandBuffer, buffer, offset, drawCount, stride);
+ 
+ }
+@@ -5146,7 +5163,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirect(
+     }
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexedIndirect(commandBuffer, buffer, offset, drawCount, stride);
+-
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexedIndirect>::Dispatch(manager, commandBuffer, buffer, offset, drawCount, stride);
+ 
+ }
+@@ -6807,7 +6824,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCount(
+     }
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+-
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirectCount>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
+ }
+@@ -6851,7 +6868,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCount(
+     }
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexedIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+-
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexedIndirectCount>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
+ }
+@@ -13544,6 +13561,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCountKHR(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirectCountKHR>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
+ }
+@@ -13588,6 +13606,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCountKHR(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexedIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexedIndirectCountKHR>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
+ }
+@@ -16773,6 +16792,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectByteCountEXT(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirectByteCountEXT(commandBuffer, instanceCount, firstInstance, counterBuffer, counterBufferOffset, counterOffset, vertexStride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirectByteCountEXT>::Dispatch(manager, commandBuffer, instanceCount, firstInstance, counterBuffer, counterBufferOffset, counterOffset, vertexStride);
+ 
+ }
+@@ -16981,6 +17001,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCountAMD(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndirectCountAMD(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndirectCountAMD>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
+ }
+@@ -17025,6 +17046,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCountAMD(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawIndexedIndirectCountAMD(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawIndexedIndirectCountAMD>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
+ }
+@@ -19868,6 +19890,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksNV(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksNV(commandBuffer, taskCount, firstTask);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksNV>::Dispatch(manager, commandBuffer, taskCount, firstTask);
+ 
+ }
+@@ -19908,6 +19931,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectNV(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksIndirectNV(commandBuffer, buffer, offset, drawCount, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksIndirectNV>::Dispatch(manager, commandBuffer, buffer, offset, drawCount, stride);
+ 
+ }
+@@ -19952,6 +19976,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectCountNV(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksIndirectCountNV(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksIndirectCountNV>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
+ }
+@@ -23791,6 +23816,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiEXT(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMultiEXT(commandBuffer, drawCount, pVertexInfo, instanceCount, firstInstance, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMultiEXT>::Dispatch(manager, commandBuffer, drawCount, pVertexInfo, instanceCount, firstInstance, stride);
+ 
+ }
+@@ -23835,6 +23861,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiIndexedEXT(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMultiIndexedEXT(commandBuffer, drawCount, pIndexInfo, instanceCount, firstInstance, stride, pVertexOffset);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMultiIndexedEXT>::Dispatch(manager, commandBuffer, drawCount, pIndexInfo, instanceCount, firstInstance, stride, pVertexOffset);
+ 
+ }
+@@ -24462,6 +24489,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawClusterHUAWEI(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawClusterHUAWEI(commandBuffer, groupCountX, groupCountY, groupCountZ);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawClusterHUAWEI>::Dispatch(manager, commandBuffer, groupCountX, groupCountY, groupCountZ);
+ 
+ }
+@@ -24498,6 +24526,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawClusterIndirectHUAWEI(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawClusterIndirectHUAWEI(commandBuffer, buffer, offset);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawClusterIndirectHUAWEI>::Dispatch(manager, commandBuffer, buffer, offset);
+ 
+ }
+@@ -29023,6 +29052,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksEXT(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksEXT(commandBuffer, groupCountX, groupCountY, groupCountZ);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksEXT>::Dispatch(manager, commandBuffer, groupCountX, groupCountY, groupCountZ);
+ 
+ }
+@@ -29063,6 +29093,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectEXT(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksIndirectEXT(commandBuffer, buffer, offset, drawCount, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksIndirectEXT>::Dispatch(manager, commandBuffer, buffer, offset, drawCount, stride);
+ 
+ }
+@@ -29107,6 +29138,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawMeshTasksIndirectCountEXT(
+ 
+     vulkan_wrappers::GetDeviceTable(commandBuffer)->CmdDrawMeshTasksIndirectCountEXT(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
++    FuzzingPipeline::Get()->RecordDrawCall((uint64_t)commandBuffer);
+     CustomEncoderPostCall<format::ApiCallId::ApiCall_vkCmdDrawMeshTasksIndirectCountEXT>::Dispatch(manager, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+ 
+ }
+diff --git a/layer/CMakeLists.txt b/layer/CMakeLists.txt
+index a5c7ea9f..78b71e1d 100644
+--- a/layer/CMakeLists.txt
++++ b/layer/CMakeLists.txt
+@@ -70,7 +70,8 @@ target_link_libraries(VkLayer_gfxreconstruct
+                         vulkan_registry
+                         $<$<BOOL:${OPENXR_SUPPORT_ENABLED}>:OpenXR>
+                         platform_specific
+-                        project_version)
++                        project_version
++			)
+ 
+ # Limit what symbols are exported
+ if(MSVC)
+diff --git a/layer/layer_vulkan_entry.cpp b/layer/layer_vulkan_entry.cpp
+index 776d693c..7c7dadc6 100644
+--- a/layer/layer_vulkan_entry.cpp
++++ b/layer/layer_vulkan_entry.cpp
+@@ -36,6 +36,7 @@
+ #include "util/platform.h"
+ 
+ #include "vulkan/vk_layer.h"
++#include "encode/fuzzing_pipeline.h" // 우리가 만든 헤더 추가
+ #include "vulkan/vulkan_ohos.h"
+ #if ENABLE_OPENXR_SUPPORT
+ #include "openxr/openxr_loader_negotiation.h"
+@@ -108,7 +109,11 @@ VKAPI_ATTR VkResult VKAPI_CALL dispatch_CreateDevice(VkPhysicalDevice
+                                                      const VkAllocationCallbacks* pAllocator,
+                                                      VkDevice*                    pDevice)
+ {
+-    return LayerVulkanEntry::Get()->dispatch_CreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
++    auto result = LayerVulkanEntry::Get()->dispatch_CreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
++    if (result == VK_SUCCESS) {
++        FuzzingPipeline::Get()->Start();
++    }
++    return result; 
+ }
+ 
+ encode::VulkanEntryBase* LayerVulkanEntry::InitSingleton()
