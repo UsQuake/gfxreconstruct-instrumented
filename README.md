@@ -1,16 +1,16 @@
-# 🧬 GFXReconstruct: Shader-Coverage Guided Fuzzing Fork 🔥
+# 🧬 Instrumental Patch of GFXReconstruct: Real-Time Shader-Coverage Oracle 🔥
 
-> **⚠️ WARNING: NOT YOUR VANILLA API RECORDER!**  
-> This is an instrumented, fuzzing-oriented fork of **[LunarG/gfxreconstruct](https://github.com/LunarG/gfxreconstruct)**.  
-> 📖 Looking for the official upstream documentation? Check out the **[Original GFXReconstruct README](https://github.com/LunarG/gfxreconstruct/blob/dev/README.md)** (or jump to [`# Project Components`](#project-components) below).
+> **⚠️ WARNING: NOT YOUR VANILLA API RECORDER!**
+>
+> This is an instrumented, fuzzing-oriented patch of [**LunarG/gfxreconstruct**](https://github.com/LunarG/gfxreconstruct).
+>
+> 📖 Looking for the official upstream documentation? Check out the [**Original GFXReconstruct README**](https://github.com/LunarG/gfxreconstruct/blob/dev/README.md) (or jump to [`# Project Components`](#project-components) below).
 
-We hijacked `VK_LAYER_LUNARG_gfxreconstruct` and turned it into a real-time, zero-copy **GPU Shader Coverage Oracle** 🧠⚡. Instead of passively dumping `.gfxr` capture files to disk, this fork hooks straight into the Vulkan ICD dispatch pipeline to spy on which SPIR-V shaders *actually* execute on the GPU—streaming live execution feedback to external fuzzers (`main_fuzzer.cpp`) and autonomous LLM agents 🤖🕹️.
+We hijacked `VK_LAYER_LUNARG_gfxreconstruct` and turned it into a real-time, zero-copy **GPU Shader Coverage Oracle** 🧠⚡. Instead of passively dumping `.gfxr` capture files to disk, this instrumental patch hooks straight into the Vulkan ICD dispatch pipeline (including DXVK/VKD3D-Proton translation layers!) to spy on which SPIR-V shaders *actually* execute on the GPU—streaming live execution feedback to external fuzzers (`main_fuzzer.cpp`) and autonomous LLM agents 🤖🕹️.
 
----
+## 🆚 Upstream vs. This Instrumental Patch
 
-## 🆚 Upstream vs. This Hacky Fork
-
-| Feature | 🧊 Original (`LunarG/gfxreconstruct`) | 🔥 This Fork (`instrumentation` branch) |
+| Feature | 🧊 Original (`LunarG/gfxreconstruct`) | 🔥 This Instrumental Patch (`instrumentation` branch) |
 | :--- | :--- | :--- |
 | **Primary Goal** | Lossless graphics API capture & deterministic replay | **Real-time SPIR-V shader coverage feedback** for black-box game fuzzing |
 | **Shader Tracking** | Serializes shader bytecode into `.gfxr` trace files | Hashes SPIR-V (`vkCreateShaderModule` + inline `pNext` / GPL libraries) in memory |
@@ -18,32 +18,55 @@ We hijacked `VK_LAYER_LUNARG_gfxreconstruct` and turned it into a real-time, zer
 | **IPC & Telemetry** | Offline `.gfxr` file output | **Zero-copy POSIX Shared Memory** (`/gfxr_fuzz_coverage`) + `/dev/shm` spin-lock sync |
 | **External Control** | None (passive capture layer) | Driven by `/dev/uinput` hardware input injection (`main_fuzzer.cpp`) or **LLM Agents** |
 
----
+## 🎮 Running on Steam / Proton (Target Game Setup)
+
+Since Windows AAA engines (RE Engine, Dunia, Frostbite) run on Linux via **Proton (DXVK / VKD3D-Proton)**, every DirectX 11/12 draw call gets translated straight into Vulkan—meaning our instrumented layer captures them natively! 🐧⚡
+
+### 📋 How to Attach to a Steam Game
+1. Open **Steam** and go to your **Library**.
+2. **Right-click** the target game (e.g., *Resident Evil 2 Remake*, *Far Cry 4*, *Mirror's Edge Catalyst*) $\rightarrow$ **Properties...**
+3. Under the **General** tab, scroll down to **Launch Options**.
+4. Paste the command below (adjust `VK_LAYER_PATH` and `GFXRECON_CAPTURE_FILE` to match your local build paths):
+
+```bash
+VK_LOADER_DEBUG=error GFXRECON_CAPTURE_TRIGGER=F3 GFXRECON_LOG_LEVEL=warn,error GFXRECON_CAPTURE_FILE=/home/akarumu/RE2_DATA.gfxr GFXRECON_MEMORY_TRACKING_MODE=page_guard VK_INSTANCE_LAYERS=VK_LAYER_LUNARG_gfxreconstruct VK_LAYER_PATH=/home/akarumu/gfxreconstruct/build/layer/ gamescope -w 1920 -h 1080 -- %command%
+```
+
+### 🔍 Launch Command Breakdown
+* `VK_LAYER_PATH=.../build/layer/` & `VK_INSTANCE_LAYERS=VK_LAYER_LUNARG_gfxreconstruct`: Forces the Vulkan loader to inject our custom-built instrumented layer ahead of the GPU driver (Mesa RADV / NVIDIA).
+* `GFXRECON_MEMORY_TRACKING_MODE=page_guard`: Uses `page_guard` memory tracking so heavy open-world streaming doesn't choke under Proton/Wine.
+* `GFXRECON_CAPTURE_TRIGGER=F3` & `GFXRECON_CAPTURE_FILE=...`: Keeps `.gfxr` disk dumping idle until `F3` is pressed, while our shader coverage oracle starts immediately upon `vkCreateDevice`!
+* `gamescope -w 1920 -h 1080 -- %command%`: Wraps the game inside a nested Wayland micro-compositor so `/dev/uinput` mouse snaps (`REL_X`/`REL_Y`) and keystrokes never lose focus or escape the window 🎯.
 
 ## 🛠️ Under the Hood: How the Instrumentation Works
 
-1. **💉 Device Bootstrapping (`layer/layer_vulkan_entry.cpp`)**  
-   The second `vkCreateDevice` returns `VK_SUCCESS`, we hijack the lifecycle and spin up `FuzzingPipeline::Get()->Start()`, initializing our shared-memory telemetry backbone before frame #1 even renders.
-2. **🔍 SPIR-V Fingerprinting — Standard & Inline (`framework/encode/custom_vulkan_api_call_encoders.cpp`)**  
-   - **Classic Modules:** Intercepts `vkCreateShaderModule` and hashes the raw SPIR-V bytecode (`pCode`, `codeSize`).
-   - **Modern Inline Shaders (`VK_KHR_maintenance5` / GPL):** Hunts down `VkShaderModuleCreateInfo` structs smuggled inside `pNext` chains, verifies the SPIR-V magic number (`0x07230203`), and hashes them on the fly (`[INLINE-SHADER-W]`). Even resolves `VK_EXT_graphics_pipeline_library` dependencies recursively!
-3. **🎯 Draw-Call Execution Oracle (`framework/generated/generated_vulkan_api_call_encoders.cpp`)**  
-   Compiling a shader doesn't mean the GPU ran it. We track `vkCmdBindPipeline` per `VkCommandBuffer` and inject `RecordDrawCall()` across **20+ Vulkan draw/mesh-task entrypoints** (`vkCmdDraw`, `vkCmdDrawIndexedIndirect`, `vkCmdDrawMeshTasksEXT`, etc.). A shader only counts as a **HIT** when a real draw call pulls the trigger 💥.
-4. **📡 Lock-Free IPC & Sync Handshake (`/dev/shm`)**  
-   Zero sockets, zero serialization overhead. The layer communicates with external processes via POSIX Shared Memory (`/gfxr_fuzz_coverage`) and filesystem spin-locks:
-   - **Trigger Start:** Fuzzer creates `/dev/shm/fuzzer_start` ➡️ Layer resets/snapshots active shader counters.
-   - **Action & Render:** Fuzzer injects virtual hardware events via Linux `/dev/uinput` (`KEY_W`, `BTN_RIGHT`, `REL_X` 360° camera snaps) 🎮.
-   - **Trigger Stop:** Fuzzer creates `/dev/shm/fuzzer_stop` ➡️ Layer flushes the executed SPIR-V hash spectrum into `SharedCoverageMap` for instant evaluation.
+1. **💉 Device Bootstrapping (`layer/layer_vulkan_entry.cpp`)**
 
----
+   The second `vkCreateDevice` returns `VK_SUCCESS`, we hijack the lifecycle and spin up `FuzzingPipeline::Get()->Start()`, initializing our shared-memory telemetry backbone before frame #1 even renders.
+
+2. **🔍 SPIR-V Fingerprinting — Standard & Inline (`framework/encode/custom_vulkan_api_call_encoders.cpp`)**
+
+   * **Classic Modules:** Intercepts `vkCreateShaderModule` and hashes the raw SPIR-V bytecode (`pCode`, `codeSize`).
+   * **Modern Inline Shaders (`VK_KHR_maintenance5` / GPL):** Hunts down `VkShaderModuleCreateInfo` structs smuggled inside `pNext` chains, verifies the SPIR-V magic number (`0x07230203`), and hashes them on the fly (`[INLINE-SHADER-W]`). Even resolves `VK_EXT_graphics_pipeline_library` dependencies recursively!
+
+3. **🎯 Draw-Call Execution Oracle (`framework/generated/generated_vulkan_api_call_encoders.cpp`)**
+
+   Compiling a shader doesn't mean the GPU ran it. We track `vkCmdBindPipeline` per `VkCommandBuffer` and inject `RecordDrawCall()` across **20+ Vulkan draw/mesh-task entrypoints** (`vkCmdDraw`, `vkCmdDrawIndexedIndirect`, `vkCmdDrawMeshTasksEXT`, etc.). A shader only counts as a **HIT** when a real draw call pulls the trigger 💥.
+
+4. **📡 Lock-Free IPC & Sync Handshake (`/dev/shm`)**
+
+   Zero sockets, zero serialization overhead. The layer communicates with external processes via POSIX Shared Memory (`/gfxr_fuzz_coverage`) and filesystem spin-locks:
+
+   * **Trigger Start:** Fuzzer creates `/dev/shm/fuzzer_start` ➡️ Layer resets/snapshots active shader counters.
+   * **Action & Render:** Fuzzer injects virtual hardware events via Linux `/dev/uinput` (`KEY_W`, `BTN_RIGHT`, `REL_X` 360° camera snaps) 🎮.
+   * **Trigger Stop:** Fuzzer creates `/dev/shm/fuzzer_stop` ➡️ Layer flushes the executed SPIR-V hash spectrum into `SharedCoverageMap` for instant evaluation.
 
 ## 🤖 Plugging in External LLMs (Agentic Fuzzing Loop)
 
 Because all state transitions are exposed via `/dev/shm` and plain-text telemetry logs (`direct_hash.log`, `inline_shader_w.log`, `draw_covered.log`), an external LLM agent can drive the game loop autonomously:
-- **👀 Perception:** The LLM tails the coverage logs or reads `SharedCoverageMap` to see which shader hashes or pipeline configurations (`total_pipes`) remain cold ❄️.
-- **🧠 Reasoning & Action:** Prompted with the current engine context and past rule hit-rates, the LLM synthesizes new `RuleAction` sequences (e.g., *"Try crouching + firing a flare near water reflections to trigger submerged volumetric shaders"*) and dispatches them through the `/dev/shm/fuzzer_start` $\rightarrow$ `/dev/uinput` $\rightarrow$ `/dev/shm/fuzzer_stop` loop 🔄.
 
----
+* **👀 Perception:** The LLM tails the coverage logs or reads `SharedCoverageMap` to see which shader hashes or pipeline configurations (`total_pipes`) remain cold ❄️.
+* **🧠 Reasoning & Action:** Prompted with the current engine context and past rule hit-rates, the LLM synthesizes new `RuleAction` sequences (e.g., *"Try crouching + firing a flare near water reflections to trigger submerged volumetric shaders"*) and dispatches them through the `/dev/shm/fuzzer_start` $\rightarrow$ `/dev/uinput` $\rightarrow$ `/dev/shm/fuzzer_stop` loop 🔄.
 
 ## 🕹️ Companion Fuzzer Example (`main_fuzzer.cpp`)
 
@@ -510,6 +533,7 @@ int main(int argc, char** argv) {
 ```
 
 ### ⚡ Quick Build & Run (Companion Fuzzer)
+
 ```bash
 # Requires framework/encode/shared_coverage.h in include path & ncurses dev headers
 g++ -O2 -std=c++17 main_fuzzer.cpp -I./framework/encode -lncurses -lpthread -lrt -o fuzzer
@@ -517,8 +541,6 @@ g++ -O2 -std=c++17 main_fuzzer.cpp -I./framework/encode -lncurses -lpthread -lrt
 # Run against target engine (0: RE Engine, 1: Dunia, 2: Frostbite)
 sudo ./fuzzer 1
 ```
-
----
 
 # Project Components
 
@@ -531,22 +553,22 @@ tools for processing capture files.
 
 The GFXReconstruct components currently provided with this repository are:
 
-- The `VK_LAYER_LUNARG_gfxreconstruct` Vulkan layer for capturing
+* The `VK_LAYER_LUNARG_gfxreconstruct` Vulkan layer for capturing
   Vulkan application commands.
-- The D3D12 capture libraries for capturing D3D12 application commands.
-- The `gfxrecon-replay` tool to replay GFXReconstruct capture files.
-- The `gfxrecon-info` tool to print information describing GFXReconstruct
+* The D3D12 capture libraries for capturing D3D12 application commands.
+* The `gfxrecon-replay` tool to replay GFXReconstruct capture files.
+* The `gfxrecon-info` tool to print information describing GFXReconstruct
   capture files.
-- The `gfxrecon-compress` tool to compress/decompress GFXReconstruct
+* The `gfxrecon-compress` tool to compress/decompress GFXReconstruct
   capture files.
-- **NOTE:** The gfxrecon-compress tool requires LZ4, Zstandard, and/or
+* **NOTE:** The gfxrecon-compress tool requires LZ4, Zstandard, and/or
       zlib, which are currently optional build dependencies.
-- The `gfxrecon-extract` tool to extract SPIR-V binaries from
+* The `gfxrecon-extract` tool to extract SPIR-V binaries from
   GFXReconstruct capture files.
-- The `gfxrecon-convert` tool to convert GFXReconstruct capture files to
+* The `gfxrecon-convert` tool to convert GFXReconstruct capture files to
   a [JSON Lines](https://jsonlines.org/) listing of API calls. (experimental
   for D3D12 captures)
-- The `gfxrecon-optimize` tool to produce new capture files with
+* The `gfxrecon-optimize` tool to produce new capture files with
   improved replay performance.
 
 ## Experimental OpenXR Support
@@ -572,37 +594,38 @@ more details
 
 ## Supported Capabilities
 
-| Capability     |   Windows  |  Linux  |  Mac  |   Android   |  Meta Quest |
-| -------------- | :--------: | :-----: | :-------: | :-----: | :---------: |
-| **Vulkan Support** ||||||
-| Capture | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction:  |
-| Replay  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction:  |
+| Capability | Windows | Linux | Mac | Android | Meta Quest |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Vulkan Support** | | | | | |
+| Capture | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
+| Replay | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | gfxrecon-compress | :white_check_mark: | :white_check_mark: | :white_check_mark: | :large_orange_diamond: | :large_orange_diamond: |
 | gfxrecon-convert | :white_check_mark: | :white_check_mark: | :white_check_mark: | :large_orange_diamond: | :large_orange_diamond: |
 | gfxrecon-info | :white_check_mark: | :white_check_mark: | :white_check_mark: | :large_orange_diamond: | :large_orange_diamond: |
 | gfxrecon-optimize | :white_check_mark: | :white_check_mark: | :white_check_mark: | :large_orange_diamond: | :x: |
-| gfxrecon-tocpp | :x: | :construction: | :x: | :construction:  | :x: |
-| **D3D12 Support** ||||||
-| Capture  | :white_check_mark: | :x: | :x: | :x: | :x: |
-| Replay   | :white_check_mark: | :x: | :x: | :x: | :x: |
+| gfxrecon-tocpp | :x: | :construction: | :x: | :construction: | :x: |
+| **D3D12 Support** | | | | | |
+| Capture | :white_check_mark: | :x: | :x: | :x: | :x: |
+| Replay | :white_check_mark: | :x: | :x: | :x: | :x: |
 | gfxrecon-compress | :white_check_mark: | :x: | :x: | :x: | :x: |
 | gfxrecon-convert | :white_check_mark: | :x: | :x: | :x: | :x: |
 | gfxrecon-info | :white_check_mark: | :x: | :x: | :x: | :x: |
 | gfxrecon-optimize | :white_check_mark: | :x: | :x: | :x: | :x: |
-| **OpenXR (Vulkan Graphics API only)** ||||||
-| Capture | :construction: | :construction: | :x: | :construction: | :construction:  |
-| Replay  | :construction: | :construction: | :x: | :construction: | :construction:  |
+| **OpenXR (Vulkan Graphics API only)** | | | | | |
+| Capture | :construction: | :construction: | :x: | :construction: | :construction: |
+| Replay | :construction: | :construction: | :x: | :construction: | :construction: |
 | gfxrecon-compress | :construction: | :construction: | :x: | :large_orange_diamond: | :large_orange_diamond: |
-| gfxrecon-convert | :construction: | :construction: | :x: | :large_orange_diamond: | :large_orange_diamond:  |
-| gfxrecon-info | :construction: | :construction: | :x: | :large_orange_diamond: | :large_orange_diamond:  |
+| gfxrecon-convert | :construction: | :construction: | :x: | :large_orange_diamond: | :large_orange_diamond: |
+| gfxrecon-info | :construction: | :construction: | :x: | :large_orange_diamond: | :large_orange_diamond: |
 | gfxrecon-optimize | :x: | :x: | :x: | :x: | :x: |
-| gfxrecon-tocpp | :x: | :x: | :x: | :x:  | :x: |
+| gfxrecon-tocpp | :x: | :x: | :x: | :x: | :x: |
 
 **Legend**
-- :white_check_mark: : Supported
-- :x: : Not Supported
-- :large_orange_diamond: : Not supported on Android/Meta Quest, but Desktop tools support modifying the resulting captures
-- :construction: : Early Preview / Alpha / Beta
+
+* :white_check_mark: : Supported
+* :x: : Not Supported
+* :large_orange_diamond: : Not supported on Android/Meta Quest, but Desktop tools support modifying the resulting captures
+* :construction: : Early Preview / Alpha / Beta
 
 ### Cross-Platform Capture/Replay Support
 
@@ -615,13 +638,13 @@ However this is not currently supported unless specified.
 
 For example, a Windows capture may replay on Linux, and vice versa,
 if:
-- Certain settings are forced in the replay application
-  - Overriding the windowing system used
-  - Disabling unknown extensions
-  - Rebinding memory
-- Compability libraries are enabled to expose operating system behavior
-  - Such as Wine.
 
+* Certain settings are forced in the replay application
+  * Overriding the windowing system used
+  * Disabling unknown extensions
+  * Rebinding memory
+* Compability libraries are enabled to expose operating system behavior
+  * Such as Wine.
 
 ## Building
 
@@ -633,13 +656,13 @@ the [BUILD.md](BUILD.md) documentation.
 Instructions for using the GFXReconstruct capture and replay tools can be
 found at the following locations:
 
-- [Desktop Usage - Vulkan](USAGE_desktop_Vulkan.md)
-- [Desktop Usage - D3D12](USAGE_desktop_D3D12.md)
-- [Android Usage](USAGE_android.md)
+* [Desktop Usage - Vulkan](USAGE_desktop_Vulkan.md)
+* [Desktop Usage - D3D12](USAGE_desktop_D3D12.md)
+* [Android Usage](USAGE_android.md)
 
 ## Testing
 
-In addition to unit tests, there are several [test apps](TESTING_test_apps.md) included that can 
+In addition to unit tests, there are several [test apps](TESTING_test_apps.md) included that can
 be used to verify GFXReconstruct output.  These test apps execute small graphics workloads which
 result in small, known .gfxr outputs.
 
